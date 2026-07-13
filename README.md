@@ -84,6 +84,55 @@ The `defaults:` section sets global defaults for `--count`, `--overlap`,
 `--timeout`, and `--parallel`; every value can still be overridden per
 command via CLI flags.
 
+### macOS: the UUID cache
+
+On macOS, CoreBluetooth hides Bluetooth MAC addresses and identifies each
+peripheral by a per-machine UUID instead. Devices are therefore matched by
+their `TP357S (XXXX)` advertisement name, which can take a while to appear
+in a scan (hence the ~20s `scan_timeout`).
+
+To speed this up, pytp357s can cache the MAC → UUID mapping in a separate
+per-machine file (default `~/.config/pytp357s/uuid_cache.json`, override
+with `--uuid-cache-file` or `uuid_cache_file` in the config). It is a
+separate file on purpose: `devices.yaml` is global and can be shared between
+all machines monitoring the same sensors (e.g. via git), while the UUIDs are
+only valid on the machine that discovered them, so the cache should stay
+local (or be shared one-per-machine).
+
+```bash
+# First run: scan normally and populate/refresh the cache
+pytp357s fetch-data all --db sensors.db --incremental --uuid-cache
+
+# (scan-devices can also populate the cache without fetching)
+pytp357s scan-devices --uuid-cache
+```
+
+With `--uuid-cache`, devices are matched by cached UUID on the very first
+advertising packet (no more waiting for the name), the file is created if
+missing, and stale entries are corrected automatically whenever a device is
+re-identified by name. Set `uuid_cache: true` in the config to make this
+the default.
+
+For the fastest scheduled runs there is also:
+
+```bash
+pytp357s fetch-data all --db sensors.db --incremental --direct-from-cache
+```
+
+`--direct-from-cache` removes the "find all devices first" wait. A BLE scan
+still runs (a device can only be connected to once it has been seen
+advertising), but each device's fetch starts the moment it is seen at its
+cached UUID (or its MAC on Linux/Windows) instead of waiting for the whole
+scan to finish, so one out-of-range device only fails its own fetch after
+`scan_timeout` instead of delaying all the others. In this mode devices are
+matched by address only: on macOS, a device missing from the cache is an
+immediate error (run once with `--uuid-cache` first), a stale UUID times
+out, and the cache is never updated — re-run with `--uuid-cache` (and
+without `--direct-from-cache`) to refresh it.
+
+On Linux/Windows all of this is unnecessary (the OS reports real MACs);
+the flags are accepted but the cache stays empty.
+
 ## Usage
 
 ### Fetch live readings

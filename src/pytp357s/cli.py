@@ -19,6 +19,64 @@ import time
 from . import __version__, storage
 from .config import ConfigError, load_config, resolve_device
 from .fetcher import process_devices
+from .uuid_cache import DEFAULT_UUID_CACHE_PATH, load_uuid_cache, save_uuid_cache
+
+
+# ── UUID cache options (shared by fetch-data and scan-devices) ───────────────
+
+
+def _add_uuid_cache_arguments(p) -> None:
+    p.add_argument(
+        "--uuid-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Cache each device's per-machine BLE address as discovered during "
+            "the scan (macOS shows CoreBluetooth UUIDs instead of MACs) and "
+            "use cached addresses to match devices faster on later scans. "
+            "The cache is a separate per-machine file, not devices.yaml. "
+            "(Default from config: uuid_cache)"
+        ),
+    )
+    p.add_argument(
+        "--uuid-cache-file",
+        metavar="FILE",
+        default=None,
+        help=(
+            f"MAC-to-UUID cache file, created if missing (implies "
+            f"--uuid-cache; default from config uuid_cache_file, or "
+            f"{DEFAULT_UUID_CACHE_PATH})"
+        ),
+    )
+
+
+def _resolve_uuid_cache_options(args, defaults) -> tuple[bool, bool, str | None]:
+    """
+    Combine CLI flags and config defaults into
+    (uuid_cache_on, direct_from_cache, uuid_cache_file).
+
+    ``uuid_cache_file`` is None when neither caching nor direct mode is
+    active; direct mode reads the cache file but never updates it.
+    """
+    if args.uuid_cache is not None:
+        uuid_cache_on = args.uuid_cache
+    elif args.uuid_cache_file:
+        uuid_cache_on = True
+    else:
+        uuid_cache_on = bool(defaults.get("uuid_cache", False))
+
+    direct = getattr(args, "direct_from_cache", None)
+    if direct is None:
+        direct = bool(defaults.get("direct_from_cache", False))
+
+    uuid_cache_file = None
+    if uuid_cache_on or direct:
+        uuid_cache_file = str(
+            args.uuid_cache_file
+            or defaults.get("uuid_cache_file")
+            or DEFAULT_UUID_CACHE_PATH
+        )
+    return uuid_cache_on, direct, uuid_cache_file
 
 
 # ── fetch-data ────────────────────────────────────────────────────────────────
@@ -97,6 +155,21 @@ def _build_fetch_parser(subparsers) -> None:
         metavar="N",
         help="Max simultaneous BLE connections (default from config; 1=serial)",
     )
+    _add_uuid_cache_arguments(p)
+    p.add_argument(
+        "--direct-from-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Don't wait for the scan to locate every device: fetch each one "
+            "as soon as it is seen advertising at its cached UUID (macOS) or "
+            "MAC, without waiting for its advertisement name. Devices "
+            "missing from the cache are an error on macOS (populate it first "
+            "with --uuid-cache); an out-of-range device fails on its own "
+            "without delaying the others. The cache is never updated in this "
+            "mode. (Default from config: direct_from_cache)"
+        ),
+    )
     p.add_argument("--verbose", action="store_true", help="Show extra debug info")
     p.add_argument(
         "--debug-overlap",
@@ -133,6 +206,9 @@ async def _run_fetch(args, cfg) -> int:
     scan_timeout = args.scan_timeout if args.scan_timeout is not None else defaults["scan_timeout"]
     parallel = args.parallel if args.parallel is not None else defaults["parallel"]
     max_fetch_count = defaults["max_fetch_count"]
+    uuid_cache_on, direct_from_cache, uuid_cache_file = _resolve_uuid_cache_options(
+        args, defaults
+    )
 
     if args.incremental and not args.db:
         print("Error: --incremental requires --db.", file=sys.stderr)
@@ -164,7 +240,8 @@ async def _run_fetch(args, cfg) -> int:
     print(
         f"Fetching {n} device{'s' if n > 1 else ''}: {', '.join(selected)}  "
         f"({'live' if args.live else 'history'}"
-        f"{' incremental' if args.incremental else ''})  "
+        f"{' incremental' if args.incremental else ''}"
+        f"{' direct-from-cache' if direct_from_cache else ''})  "
         f"[{mode}]  {storage_desc}"
     )
     print()
@@ -183,6 +260,9 @@ async def _run_fetch(args, cfg) -> int:
         max_fetch_count=max_fetch_count,
         verbose=args.verbose,
         debug_overlap=args.debug_overlap,
+        uuid_cache_file=uuid_cache_file,
+        update_uuid_cache=uuid_cache_on,
+        direct_from_cache=direct_from_cache,
     )
 
     ok = warn = fail = 0
@@ -258,6 +338,7 @@ def _build_scan_parser(subparsers) -> None:
         metavar="SEC",
         help="How long to scan in seconds (default from config or 20s)",
     )
+    _add_uuid_cache_arguments(p)
     p.set_defaults(_handler=_cmd_scan_devices)
 
 
@@ -305,7 +386,17 @@ async def _run_scan(args, cfg) -> int:
     # Label lookup always covers all config devices so --all mode labels known ones too.
     known_by_addr = {dev["mac"].upper(): key for key, dev in devices_cfg.items()}
     suffix_to_key = {mac_to_name_suffix(dev["mac"]): key for key, dev in devices_cfg.items()}
+    mac_by_key = {key: dev["mac"].upper() for key, dev in devices_cfg.items()}
     target_keys = set(selected.keys())
+
+    uuid_cache_on, _, uuid_cache_file = _resolve_uuid_cache_options(args, defaults)
+    cache_map = load_uuid_cache(uuid_cache_file) if uuid_cache_on else {}
+    uuid_to_key = {}
+    for key in devices_cfg:
+        cached_uuid = cache_map.get(mac_by_key[key])
+        if cached_uuid:
+            uuid_to_key[cached_uuid] = key
+    learned: dict[str, str] = {}
 
     if target_keys:
         print(f"Scanning for {', '.join(selected)} (timeout {scan_timeout:.0f}s)...")
@@ -334,9 +425,13 @@ async def _run_scan(args, cfg) -> int:
             return
         elapsed = time.monotonic() - start
         key = known_by_addr.get(addr)
+        if key is None:
+            key = uuid_to_key.get(addr)
         if key is None and device.name:
             if device.name.startswith("TP357S (") and device.name.endswith(")"):
                 key = suffix_to_key.get(device.name[8:-1])
+        if key is not None and uuid_cache_on and addr != mac_by_key[key]:
+            learned[mac_by_key[key]] = addr
         if args.all or (key is not None and key in target_keys):
             seen.add(addr)
             label = f"[{key}]" if key else ""
@@ -359,6 +454,11 @@ async def _run_scan(args, cfg) -> int:
                 await asyncio.wait_for(all_targets_found.wait(), timeout=scan_timeout)
             except asyncio.TimeoutError:
                 pass
+
+    if uuid_cache_on and any(cache_map.get(m) != u for m, u in learned.items()):
+        cache_map.update(learned)
+        save_uuid_cache(uuid_cache_file, cache_map)
+        print(f"\nUUID cache updated: {uuid_cache_file}")
 
     if not seen:
         print("\nNo devices found.")

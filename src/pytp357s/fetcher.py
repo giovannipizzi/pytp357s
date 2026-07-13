@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import protocol, storage
+from . import protocol, storage, uuid_cache
 
 TS_FORMAT = "%Y-%m-%d %H:%M"
 
@@ -30,11 +31,24 @@ class FetchResult:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-async def fetch_live(key: str, device: dict[str, Any], scan_timeout: float = 20) -> FetchResult:
+async def fetch_live(
+    key: str,
+    device: dict[str, Any],
+    scan_timeout: float = 20,
+    uuid_map: Optional[dict[str, str]] = None,
+    direct: bool = False,
+    on_devices_found=None,
+) -> FetchResult:
     """Fetch a single live reading from a device."""
     address = device["mac"]
     try:
-        temp, hum = await protocol.ble_fetch_live(address, scan_timeout=scan_timeout)
+        temp, hum = await protocol.ble_fetch_live(
+            address,
+            scan_timeout=scan_timeout,
+            uuid_map=uuid_map,
+            direct=direct,
+            on_devices_found=on_devices_found,
+        )
         ts = datetime.datetime.now().strftime(TS_FORMAT)
         return FetchResult(
             key=key,
@@ -294,6 +308,9 @@ async def process_devices(
     max_fetch_count: int,
     verbose: bool = False,
     debug_overlap: bool = False,
+    uuid_cache_file: Optional[str] = None,
+    update_uuid_cache: bool = False,
+    direct_from_cache: bool = False,
 ) -> dict[str, FetchResult]:
     """
     Fetch data from all requested devices, returning a FetchResult per device key.
@@ -304,18 +321,76 @@ async def process_devices(
     For history: a single BLE scan locates all devices, then connections are
     established in parallel (semaphore inside ``ble_fetch_history``), and
     results are post-processed per device.
+
+    UUID cache (see ``pytp357s.uuid_cache``): when ``uuid_cache_file`` is set,
+    the MAC→UUID mapping in it is used to match devices during the scan
+    without waiting for their advertisement name (only relevant on macOS,
+    where the OS hides MAC addresses). With ``update_uuid_cache``, addresses
+    learned or corrected during the scan are written back to the file. With
+    ``direct_from_cache``, the scan is not waited on collectively: each
+    device is fetched as soon as it is seen advertising at its cached UUID
+    (or MAC on Linux/Windows), matched by address only; on macOS, devices
+    without a cache entry fail immediately with an explanatory error, and
+    nothing is written back.
     """
+    uuid_map: dict[str, str] = {}
+    if uuid_cache_file:
+        uuid_map = uuid_cache.load_uuid_cache(uuid_cache_file)
+
+    on_devices_found = None
+    if uuid_cache_file and update_uuid_cache and not direct_from_cache:
+        def on_devices_found(found: dict[str, Any]) -> None:
+            learned = uuid_cache.learned_uuids(found)
+            if any(uuid_map.get(mac) != uuid for mac, uuid in learned.items()):
+                uuid_map.update(learned)
+                uuid_cache.save_uuid_cache(uuid_cache_file, uuid_map)
+
+    # In direct mode on macOS, a device without a cached UUID cannot be
+    # matched at all — fail it up front instead of waiting for the timeout.
+    precheck_errors: dict[str, FetchResult] = {}
+    if direct_from_cache and sys.platform == "darwin":
+        fetchable: dict[str, dict[str, Any]] = {}
+        for key, device in devices.items():
+            mac = device["mac"].upper()
+            if mac in uuid_map:
+                fetchable[key] = device
+            else:
+                precheck_errors[key] = FetchResult(
+                    key=key,
+                    status="error",
+                    message=(
+                        f"No cached UUID for {mac} in "
+                        f"{uuid_cache_file or 'the UUID cache'}. On macOS, "
+                        f"direct-from-cache needs each device's CoreBluetooth "
+                        f"UUID. Run once with --uuid-cache (and without "
+                        f"--direct-from-cache) to discover and cache it."
+                    ),
+                )
+        devices = fetchable
+
+    if not devices:
+        return precheck_errors
+
     if live:
         sem = asyncio.Semaphore(parallelism)
 
         async def _live_one(key: str, device: dict) -> FetchResult:
             async with sem:
-                return await fetch_live(key, device, scan_timeout=scan_timeout)
+                return await fetch_live(
+                    key,
+                    device,
+                    scan_timeout=scan_timeout,
+                    uuid_map=uuid_map,
+                    direct=direct_from_cache,
+                    on_devices_found=on_devices_found,
+                )
 
         results_list = await asyncio.gather(
             *[_live_one(k, d) for k, d in devices.items()]
         )
-        return {r.key: r for r in results_list}
+        live_results = {r.key: r for r in results_list}
+        live_results.update(precheck_errors)
+        return live_results
 
     # ── History fetch ────────────────────────────────────────────────────────
 
@@ -345,6 +420,9 @@ async def process_devices(
         timeout=timeout,
         scan_timeout=scan_timeout,
         verbose=verbose,
+        uuid_map=uuid_map,
+        direct=direct_from_cache,
+        on_devices_found=on_devices_found,
     )
 
     # Post-process each result: assign timestamps, verify overlap, write.
@@ -399,4 +477,5 @@ async def process_devices(
             )
         fetch_results[key] = result
 
+    fetch_results.update(precheck_errors)
     return fetch_results

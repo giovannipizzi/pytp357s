@@ -18,6 +18,17 @@ defaults:
   scan_timeout: 20         # BLE device discovery timeout in seconds (macOS needs ~20s)
   parallel: 2              # max simultaneous BLE connections (1 = serial)
 
+  # MAC->UUID cache (mainly useful on macOS, where the OS hides MAC addresses
+  # and shows per-machine CoreBluetooth UUIDs instead). The cache is a
+  # separate per-machine JSON file: this devices.yaml can be shared between
+  # machines (e.g. via git), the UUID cache must not be.
+  # uuid_cache: true                # read + auto-update the cache during scans
+  # uuid_cache_file: ~/.config/pytp357s/uuid_cache.json   # (this is the default)
+  # direct_from_cache: true         # fetch each device as soon as it is seen,
+  #                                 # without waiting for the scan to locate all
+  #                                 # of them; on macOS every device must
+  #                                 # already be in the cache
+
 devices:
   S1:
     mac: "AA:BB:CC:11:22:33"

@@ -30,6 +30,10 @@ BUILTIN_DEFAULTS = {
     "timeout": 120,
     "scan_timeout": 20,
     "parallel": 2,
+    # MAC→UUID cache (per monitoring machine, see pytp357s.uuid_cache):
+    "uuid_cache": False,       # read + auto-update the cache during scans
+    "uuid_cache_file": None,   # None = ~/.config/pytp357s/uuid_cache.json
+    "direct_from_cache": False,  # fetch each device as soon as it is seen, don't wait for all
 }
 
 
