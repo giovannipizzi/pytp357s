@@ -11,6 +11,7 @@ import asyncio
 import datetime
 
 from bleak import BleakClient, BleakScanner
+from datetime import timezone
 
 # ── BLE characteristic UUIDs ────────────────────────────────────────────────
 UUID_NOTIFY = "00010203-0405-0607-0809-0a0b0c0d2b10"
@@ -124,7 +125,7 @@ def make_datetime_cmd(now: datetime.datetime | None = None) -> bytes:
     requests until it has received a datetime sync on the current connection.
     """
     if now is None:
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(timezone.utc)
     p = bytes(
         [
             0xA5,
@@ -153,7 +154,7 @@ def make_history_cmds(count: int, now: datetime.datetime | None = None) -> tuple
         (cmd1, cmd2, cmd3) — write these in order, ~200ms apart.
     """
     if now is None:
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(timezone.utc)
     lo, hi = count & 0xFF, (count >> 8) & 0xFF
     cmd1 = bytes.fromhex("cccc0201000001046666")
     cmd2 = bytes.fromhex("cccc04000000046666")
@@ -227,7 +228,7 @@ def assign_timestamps(
     Returns a list of (datetime, temp, hum) tuples, oldest first.
     """
     if fetch_time is None:
-        fetch_time = datetime.datetime.now().replace(second=0, microsecond=0)
+        fetch_time = datetime.datetime.now(timezone.utc).replace(second=0, microsecond=0)
     timestamped = [
         (fetch_time - datetime.timedelta(minutes=i * interval_minutes), t, h)
         for i, (t, h) in enumerate(readings)
@@ -352,7 +353,7 @@ async def ble_fetch_history(
 
                     # Compute fetch count now, inside the established connection,
                     # so `now` accurately reflects the start of the protocol exchange.
-                    now = datetime.datetime.now()
+                    now = datetime.datetime.now(timezone.utc)
                     fetch_time = now.replace(second=0, microsecond=0)
                     last_ts = last_ts_map.get(address)
                     interval_minutes = 1
