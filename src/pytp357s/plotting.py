@@ -9,6 +9,7 @@ to a PNG file.
 from __future__ import annotations
 
 from typing import Any, Optional
+from datetime import timezone
 
 import matplotlib
 
@@ -68,7 +69,7 @@ def plot_devices(
         if hours is not None:
             import datetime
 
-            cutoff = datetime.datetime.now() - datetime.timedelta(hours=hours)
+            cutoff = datetime.datetime.now(timezone.utc) - datetime.timedelta(hours=hours)
             rows = [r for r in rows if r[0] >= cutoff]
             if not rows:
                 continue

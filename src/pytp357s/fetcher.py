@@ -14,6 +14,7 @@ import datetime
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from datetime import timezone
 
 from . import protocol, storage, uuid_cache
 
@@ -49,7 +50,7 @@ async def fetch_live(
             direct=direct,
             on_devices_found=on_devices_found,
         )
-        ts = datetime.datetime.now().strftime(TS_FORMAT)
+        ts = datetime.datetime.now(timezone.utc).strftime(TS_FORMAT)
         return FetchResult(
             key=key,
             status="ok",
