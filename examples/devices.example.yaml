@@ -12,7 +12,9 @@
 
 # Global defaults. All of these can be overridden per-command via CLI flags.
 defaults:
-  max_fetch_count: 20000   # max records to request when no prior data exists (16-bit max 65535)
+  max_fetch_count: 20000   # max records to request when no prior data exists
+                           # (history retrieval is capped at 28800 records
+                           # = 20 days; larger values are clamped)
   overlap: 15              # records to re-fetch and verify in incremental mode
   timeout: 120             # BLE response timeout in seconds (waiting for data after connect)
   scan_timeout: 20         # BLE device discovery timeout in seconds (macOS needs ~20s)

@@ -16,11 +16,16 @@ For usage instructions, see [README.md](README.md).
 
 The **TP357S** is a BLE temperature/humidity sensor by ThermoPro. Despite
 sharing a name with the original TP357, the S variant uses a **different
-GATT protocol** for history retrieval. Existing open-source tools written
-for the original TP357 (e.g. `tpy357`, `pasky/tp357`) do not work correctly
-with the S variant. They may connect and may return a live reading, but
-history requests using the original opcodes (`0xa6`/`0xa7`/`0xa8`) return
-only a live-reading echo, not historical data.
+GATT protocol** for history retrieval. Tools written only for the original
+TP357 (e.g. `tpy357`) do not work correctly with the S variant. They may
+connect and may return a live reading, but history requests using the
+original opcodes (`0xa6`/`0xa7`/`0xa8`) return only a live-reading echo,
+not historical data.
+
+[`pasky/tp357`](https://github.com/pasky/tp357) has since implemented this
+protocol as well (a BlueZ/pydbus port, no bleak/asyncio), serving as an
+independent second implementation; several findings below (buffer size,
+response checksum, battery) were established with it on real hardware.
 
 ---
 
@@ -48,19 +53,42 @@ packets (manufacturer data), decodable passively without connecting. When
 connected, it also sends a `0xc2` notification on the notify characteristic:
 
 ```
-c2 00 00 TL TH HH XX
+c2 00 00 TL TH HH 2c
 ```
 
 | Bytes | Meaning |
 |-------|---------|
 | `c2` | Opcode (live reading) |
-| `00 00` | Padding |
+| `00 00` | Padding (the original TP357 sends `01 00` here) |
 | `TL TH` | Temperature x 10, signed 16-bit little-endian |
 | `HH` | Relative humidity, uint8 |
-| `XX` | Unknown (see Open Questions) |
+| `2c` | Constant terminator (observed identical across devices and battery states; **not** battery level) |
 
 **Example:** `c2 00 00 ef 00 28 2c` -> temp = `0x00ef` = 239 -> **23.9degC**,
 hum = `0x28` = **40%**
+
+### Battery level
+
+Battery level is not present in the `0xc2` notification; it is available
+passively in the **advertisement manufacturer data**, as already implemented
+in [Bluetooth-Devices/thermopro-ble](https://github.com/Bluetooth-Devices/thermopro-ble):
+the lower two bits of payload byte 4 map to `{0: 1%, 1: 50%, 2: 100%}`.
+Observed advertisement payloads (manufacturer-data company-ID bytes
+included):
+
+```
+TP357  (five units): c2 TL TH HH BB 2c        BB = 01 or 02 (battery)
+TP357S:              c2 TL TH HH 22 0b 01     0x22 & 3 = 2 -> 100% (fresh)
+```
+
+This was confirmed against a mixed fleet: old-battery TP357s read "50%",
+a fresh TP357S "100%". The TP357S trailing `0b 01` and the upper bits of
+the `0x22` byte remain unexplained. (The unrelated `tpy357` library
+computes `battery_level / 2 * 100` from the `0x2c` terminator byte, which
+produces nonsensical results like 1700% -- consistent with that byte being
+a constant terminator rather than battery.)
+
+Note: pulling the battery appears to clear the device's stored history.
 
 ---
 
@@ -91,7 +119,7 @@ a5 YY MM DD HH MM SS DOW CS
 | `HH` | Hour (0-23) |
 | `MM` | Minute (0-59) |
 | `SS` | Second (0-59) |
-| `DOW` | Day of week (1=Sunday ... 7=Saturday) |
+| `DOW` | Day of week (1=Sunday ... 7=Saturday in observed app traffic; the device also accepts 1=Monday ... 7=Sunday — validation is lax) |
 | `CS` | Checksum: `sum(all previous bytes) & 0xff` |
 
 The device responds with two notifications: first a `0xc2` live reading,
@@ -110,8 +138,11 @@ cc cc 02 01 00 00 01 04 66 66
 
 **Command 2 -- Offset (appears ignored by firmware):**
 ```
-cc cc 04 00 00 00 00 04 66 66
+cc cc 04 00 00 00 04 66 66
 ```
+
+(A 10-byte variant with an extra `00` before the `04` has also been seen in
+app captures; the 9-byte form above is what `pytp357s` sends and works.)
 
 **Command 3 -- Data request:**
 ```
@@ -139,17 +170,17 @@ each). The stream starts with `cc cc` and ends with `66 66`. Reassemble all
 chunks before decoding.
 
 ```
-cc cc 01 [N2 N1 N0] 00 [R R R] [R R R] ... [CS] 66 66
+cc cc 01 [L0 L1 L2] 00 [R R R] [R R R] ... [CS] 66 66
 ```
 
 | Field | Meaning |
 |-------|---------|
 | `cc cc` | Magic prefix |
 | `01` | Subcommand echo |
-| `N2 N1 N0` | 3-byte little-endian: `(records_returned * 3) + 1` |
+| `L0 L1 L2` | 3-byte little-endian (in stream order, LSB first): `(records_returned * 3) + 1`. E.g. 100 records -> `2d 01 00` = 301 |
 | `00` | Padding |
 | `R R R` | Reading: 2-byte signed LE temp x 10, 1-byte humidity |
-| `CS` | Checksum byte |
+| `CS` | Checksum: `sum(all bytes between the cc cc prefix and CS itself) & 0xff`, i.e. over `01 [L0 L1 L2] 00 [payload]`. Verified against a real 100-record capture (CS = `0xb5`) |
 | `66 66` | Magic suffix |
 
 **Reading triplet:**
@@ -165,19 +196,35 @@ Implemented in `protocol.decode_history_response()`.
 
 ## Key Behaviours
 
-### Record count is 16-bit
+### Record count is 16-bit, but capped at 28800
 
 The count field `NL NH` in command 3 is a **16-bit little-endian unsigned
-integer** (max 65535), not 8-bit. Counts above 255 work correctly and are
-the normal way to fetch large amounts of history.
+integer**, not 8-bit. Counts above 255 work correctly and are the normal
+way to fetch large amounts of history.
+
+However, the firmware **silently ignores (no response at all, not even an
+empty stream) any request with a count above 28800** = 20 days × 1440
+minute-records — presumably the history buffer size. Established by
+bisection on real hardware:
+
+| requested count | response |
+|---|---|
+| 20000, 25000, 28800 | full history streamed |
+| 28801, 30000, 32767, 32768, 40000, 43200, 64800, 65535 | none |
+
+So 28800 is the effective "give me everything" value; `pytp357s` clamps
+requests to it (`protocol.MAX_HISTORY_COUNT`). Note that by default only
+20000 records are requested on a first fetch (configurable under
+`max_fetch_count` in the YAML configuration file), so a bit less than
+2 weeks; increase up to 28800 to fetch further back.
 
 ### No real pagination
 
 The device always returns the N most-recent records regardless of the
-4-byte field in command 2. To fetch all available history, request a large
-count (e.g. 20000). The device returns however much it has stored and
-closes with `66 66`. Requesting more than the device has simply returns
-everything it has.
+zero field in command 2. To fetch all available history, request a count
+of 28800 (see above). The device returns however much it has stored and
+closes with `66 66`. Requesting more than the device has (up to that cap)
+simply returns everything it has.
 
 ### Response is streaming
 
@@ -197,33 +244,12 @@ These are aspects of the protocol that are not yet fully understood.
 While issues/pull requests investigating these are welcome, I might
 not have the time to follow up and check on them.
 
-### Buffer size / maximum history
-
-It is unclear yet what is the maximum buffer size (history) on device,
-but considering that the `count` is a 16-bit little-endian, probably
-the device can store ~65535 entries (one per minute), so ~45 days.
-But it is unclear if the actual storage is so long, or it is shorter.
-Checking on a long-running device and fetching data from scratch will
-allow to confirm this.
-Note that internally, by default, only 20000 entries at most are fetched
-on a first fetch (configurable under `max_fetch_count` in the YAML
-configuration file), so a bit less than 2 weeks. Increase this value to
-fetch further back, or to test the actual buffer size.
-
 ### Recording interval
 
 All observed data is at **1-minute intervals**. It's unknown whether the
 official ThermoPro app can configure a different interval, and if so how
 that would affect the protocol (the response format has no explicit
 interval field -- it's assumed from context).
-
-### Battery level
-
-The `0xc2` live-reading packet has an unknown trailing byte (`XX`, observed
-as `0x2c` in most captures). This may encode battery level, but the formula
-is unconfirmed. (Note: the unrelated `tpy357` library computes
-`battery_level / 2 * 100`, which produces nonsensical results like 1700% --
-so that formula does not aply to the `TP357S` device.)
 
 ### Week/year history modes
 
@@ -238,11 +264,14 @@ no separate "week" or "year" mode.
 The device appears to accept commands with incorrect checksums (it does not
 seem to validate them strictly). The checksum formula
 (`sum of body bytes & 0xff`) was confirmed empirically against real app
-traffic but its enforcement by the firmware is unclear.
+traffic but its enforcement by the firmware is unclear. (The *response*
+checksum uses the same formula and is understood -- see History Response
+Format above.)
 
 ### Command 2 offset field
 
-The 4-byte field in command 2 looks like it could be a record offset for
+The zero field in command 2 (3 bytes in the 9-byte form, 4 in the 10-byte
+capture variant) looks like it could be a record offset for
 pagination, but varying it has no observed effect -- the device always
 returns the most recent N records starting from record 0. True random-access
 pagination into the history buffer may simply not be implemented in the
