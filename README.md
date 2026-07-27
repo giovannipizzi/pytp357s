@@ -43,6 +43,7 @@ cp examples/devices.example.yaml devices.yaml
 ```yaml
 defaults:
   max_fetch_count: 20000   # max records to request when no prior data exists
+                           # (history retrieval is capped at 28800 = 20 days)
   overlap: 15
   timeout: 120
   scan_timeout: 20        # BLE discovery timeout (macOS needs ~20s)

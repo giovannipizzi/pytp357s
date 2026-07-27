@@ -16,6 +16,13 @@ from bleak import BleakClient, BleakScanner
 UUID_NOTIFY = "00010203-0405-0607-0809-0a0b0c0d2b10"
 UUID_WRITE = "00010203-0405-0607-0809-0a0b0c0d2b11"
 
+# Maximum accepted history request: 28800 = 20 days × 1440 one-minute
+# records. The firmware silently ignores (no response at all) any history
+# request with a larger count, so this is the effective "fetch everything"
+# value (and presumably the buffer size, though only the request limit is
+# proven). Determined by bisection on real hardware; see PROTOCOL.md.
+MAX_HISTORY_COUNT = 28800
+
 
 # ── Device discovery ─────────────────────────────────────────────────────────
 
@@ -145,15 +152,20 @@ def make_history_cmds(count: int, now: datetime.datetime | None = None) -> tuple
     Build the three-command sequence used to request history records.
 
     Args:
-        count: number of records to request (16-bit, max 65535). The device
-            returns however many records it actually has, up to ``count``.
+        count: number of records to request (>= 1). The device returns
+            however many records it actually has, up to ``count``. Values
+            above ``MAX_HISTORY_COUNT`` (28800) are clamped, since the
+            firmware silently ignores larger requests (no response at all).
         now: current datetime to embed in the request (defaults to now).
 
     Returns:
         (cmd1, cmd2, cmd3) — write these in order, ~200ms apart.
     """
+    if count < 1:
+        raise ValueError(f"count must be >= 1, got {count}")
     if now is None:
         now = datetime.datetime.now()
+    count = min(count, MAX_HISTORY_COUNT)
     lo, hi = count & 0xFF, (count >> 8) & 0xFF
     cmd1 = bytes.fromhex("cccc0201000001046666")
     cmd2 = bytes.fromhex("cccc04000000046666")
@@ -191,8 +203,24 @@ def decode_history_response(chunks: list[bytes]) -> list[tuple[float, int]]:
     if buf[:2] != b"\xcc\xcc":
         return []
     buf = buf[2:]
-    if buf[-2:] == b"\x66\x66":
-        buf = buf[:-2]
+    if buf[-2:] != b"\x66\x66":
+        raise ValueError("History response missing 66 66 suffix (truncated transfer?)")
+    buf = buf[:-2]
+    # buf is now: 01 [len x3 LE] 00 [payload] [CS]
+    if len(buf) < 6 or buf[0] != 0x01:
+        raise ValueError("History response has malformed header")
+    declared_len = int.from_bytes(buf[1:4], "little")
+    if declared_len != len(buf) - 5 or (declared_len - 1) % 3 != 0:
+        raise ValueError(
+            f"History response length mismatch: header declares "
+            f"{declared_len} bytes, got {len(buf) - 5} (truncated transfer?)"
+        )
+    cs = sum(buf[:-1]) & 0xFF
+    if cs != buf[-1]:
+        raise ValueError(
+            f"History response checksum mismatch: "
+            f"expected {buf[-1]:#04x}, computed {cs:#04x}"
+        )
     pairs_raw = buf[5:-1]  # skip 5-byte header and trailing checksum
     readings = []
     for i in range(len(pairs_raw) // 3):
@@ -208,7 +236,8 @@ def decode_live_response(data: bytes) -> tuple[float, int]:
     Decode a live-reading notification (0xc2 packet) into
     (temperature_celsius, humidity_percent).
 
-    Packet format: c2 00 00 TL TH HH XX
+    Packet format: c2 00 00 TL TH HH 2c (the trailing 2c is a constant
+    terminator).
     """
     temp = int.from_bytes(data[3:5], "little", signed=True) / 10
     hum = data[5]
@@ -288,7 +317,10 @@ async def ble_fetch_history(
             not called in ``direct`` mode.
 
     Returns:
-        Dict mapping uppercase address to (readings, fetch_time) or an Exception.
+        Dict mapping uppercase address to (readings, fetch_time,
+        requested_count) or an Exception. ``requested_count`` is the record
+        count actually sent to the device (after clamping to
+        ``MAX_HISTORY_COUNT``).
     """
     addresses = [d["address"].upper() for d in devices_info]
     label_map = {d["address"].upper(): d.get("label", d["address"]) for d in devices_info}
@@ -363,6 +395,9 @@ async def ble_fetch_history(
                         fetch_count = elapsed + overlap
                     else:
                         fetch_count = max_fetch_count
+                    # Requests above the device's history buffer size get no
+                    # response at all, so clamp (see MAX_HISTORY_COUNT).
+                    fetch_count = min(fetch_count, MAX_HISTORY_COUNT)
 
                     if verbose:
                         print(f"{prefix}Requesting {fetch_count} records...")
@@ -387,7 +422,7 @@ async def ble_fetch_history(
                 raise RuntimeError("Response received but contained no valid readings.")
             if verbose:
                 print(f"{prefix}Received {len(readings)} records.")
-            results[address] = (readings, fetch_time)
+            results[address] = (readings, fetch_time, fetch_count)
         except Exception as e:  # noqa: BLE001
             results[address] = e
 

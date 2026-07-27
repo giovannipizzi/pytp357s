@@ -270,7 +270,7 @@ async def _run_fetch(args, cfg) -> int:
         label = f"{key} ({selected[key].get('name', key)})"
         icon = {"ok": "\u2713", "warning": "\u26a0", "error": "\u2717"}[result.status]
         print(f"  {icon}  {label}: {result.message}")
-        if result.status == "ok" and result.data is not None and not args.db and not args.live:
+        if result.status in ("ok", "warning") and result.data is not None and not args.db and not args.live:
             print(f"\n     {'Timestamp':<20} {'Temp':>7} {'Hum':>5}")
             print(f"     {'-' * 34}")
             for ts, temp, hum in result.data:

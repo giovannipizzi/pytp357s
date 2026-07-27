@@ -438,11 +438,32 @@ async def process_devices(
             fetch_results[key] = FetchResult(key=key, status="error", message="No result received.")
             continue
 
-        readings, fetch_time = raw
+        readings, fetch_time, requested_count = raw
 
-        if count is None and len(readings) == max_fetch_count:
+        cap_warning = None
+        if (
+            requested_count >= protocol.MAX_HISTORY_COUNT
+            and len(readings) >= requested_count
+        ):
+            # The protocol's maximum retrieval window was requested (any
+            # larger request gets no response from the firmware) and came
+            # back full. Whatever older data may exist cannot be retrieved,
+            # so there is nothing the user can do about it — warn but proceed.
+            cap_warning = (
+                f"Fetched {len(readings)} records, filling the protocol's "
+                f"maximum retrieval window ({protocol.MAX_HISTORY_COUNT} "
+                f"records = 20 days; larger requests get no response) — any "
+                f"older data cannot be fetched."
+            )
+        elif (
+            count is None
+            and new_only_from_map[key] is None
+            and len(readings) == requested_count
+        ):
+            # First fetch (no prior data): the request size came from
+            # max_fetch_count and came back full, so it likely truncated.
             msg = (
-                f"Fetched exactly {max_fetch_count} records, which is the current "
+                f"Fetched exactly {requested_count} records, which is the current "
                 f"max-fetch-count limit — older records may have been truncated. "
                 f"Increase max_fetch_count in devices.yaml (or pass --count N) "
                 f"and re-fetch."
@@ -452,8 +473,6 @@ async def process_devices(
                 continue
             # --force: warn but proceed
             cap_warning = msg
-        else:
-            cap_warning = None
 
         timestamped = protocol.assign_timestamps(readings, fetch_time, interval_minutes=1)
         result = _post_process_history(
