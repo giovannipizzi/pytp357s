@@ -249,6 +249,12 @@ storage.init_db("sensors.db")
 storage.append("sensors.db", "S1", timestamped)
 ```
 
+For history fetches, pass an existing `BleakScanner` as `ble_scanner` to reuse
+its discovered devices without starting or stopping another scan. The library
+polls its discovered-device cache for up to `scan_timeout`, so the requested
+device does not need to be present when `process_devices()` is called, but it
+must advertise during that period.
+
 For the full fetch pipeline (incremental logic, overlap/gap verification),
 see `pytp357s.fetcher.process_devices()`.
 
