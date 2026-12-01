@@ -11,6 +11,7 @@ import asyncio
 import datetime
 
 from bleak import BleakClient, BleakScanner
+from datetime import timezone
 
 # ── BLE characteristic UUIDs ────────────────────────────────────────────────
 UUID_NOTIFY = "00010203-0405-0607-0809-0a0b0c0d2b10"
@@ -34,6 +35,46 @@ def mac_to_name_suffix(mac: str) -> str:
     return "".join(parts[-2:])
 
 
+def _device_match_maps(
+    addresses: list[str],
+    uuid_map: dict[str, str] | None,
+    match_names: bool,
+) -> tuple[set[str], dict[str, str], dict[str, str]]:
+    addresses_upper = {address.upper() for address in addresses}
+    suffix_to_addr = (
+        {mac_to_name_suffix(address): address.upper() for address in addresses}
+        if match_names
+        else {}
+    )
+    uuid_to_addr: dict[str, str] = {}
+    if uuid_map:
+        for mac in addresses_upper:
+            uuid = uuid_map.get(mac)
+            if uuid:
+                uuid_to_addr[uuid.upper()] = mac
+    return addresses_upper, uuid_to_addr, suffix_to_addr
+
+
+def _match_device_address(
+    device,
+    addresses_upper: set[str],
+    uuid_to_addr: dict[str, str],
+    suffix_to_addr: dict[str, str],
+) -> str | None:
+    address = device.address.upper()
+    if address in addresses_upper:
+        return address
+    if address in uuid_to_addr:
+        return uuid_to_addr[address]
+    if (
+        device.name
+        and device.name.startswith("TP357S (")
+        and device.name.endswith(")")
+    ):
+        return suffix_to_addr.get(device.name[8:-1])
+    return None
+
+
 async def find_devices(
     addresses: list[str],
     scan_timeout: float = 20,
@@ -41,6 +82,7 @@ async def find_devices(
     labels: dict[str, str] | None = None,
     uuid_map: dict[str, str] | None = None,
     match_names: bool = True,
+    ble_scanner: BleakScanner | None = None,
 ) -> dict[str, object]:
     """
     Scan for multiple TP357S devices simultaneously.
@@ -59,20 +101,38 @@ async def find_devices(
             name to appear in a scan response.
         match_names: set to False to disable the TP357S name-suffix fallback
             and match only by MAC / cached address.
+        ble_scanner: optional existing scanner; when provided, only its
+            discovered-device cache is polled until all requested devices are
+            found or ``scan_timeout`` expires; the scanner is not managed.
 
     Returns a dict mapping uppercase MAC address to the discovered BLEDevice.
     Addresses not found within the timeout are absent from the result.
     """
-    addresses_upper = {a.upper() for a in addresses}
-    suffix_to_addr = (
-        {mac_to_name_suffix(a): a.upper() for a in addresses} if match_names else {}
+    addresses_upper, uuid_to_addr, suffix_to_addr = _device_match_maps(
+        addresses, uuid_map, match_names
     )
-    uuid_to_addr: dict[str, str] = {}
-    if uuid_map:
-        for mac in addresses_upper:
-            uuid = uuid_map.get(mac)
-            if uuid:
-                uuid_to_addr[uuid.upper()] = mac
+    if ble_scanner is not None:
+        found: dict[str, object] = {}
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + scan_timeout
+        while True:
+            for device in ble_scanner.discovered_devices:
+                matched = _match_device_address(
+                    device, addresses_upper, uuid_to_addr, suffix_to_addr
+                )
+                if matched and matched not in found:
+                    found[matched] = device
+                    if verbose:
+                        remaining = len(addresses_upper) - len(found)
+                        label = labels.get(matched, matched) if labels else matched
+                        missing_note = f" ({remaining} still missing)" if remaining else ""
+                        print(f"  [{label}] Found{missing_note}: {matched} - {device.name}")
+            if len(found) == len(addresses_upper):
+                return found
+            remaining_time = deadline - loop.time()
+            if remaining_time <= 0:
+                return found
+            await asyncio.sleep(min(0.1, remaining_time))
 
     found: dict[str, object] = {}
     all_found = asyncio.Event()
@@ -80,20 +140,9 @@ async def find_devices(
     def callback(device, _advertisement_data) -> None:
         if all_found.is_set():
             return
-        addr = device.address.upper()
-        matched: str | None = None
-        if addr in addresses_upper:
-            matched = addr
-        elif addr in uuid_to_addr:
-            matched = uuid_to_addr[addr]
-        elif (
-            device.name
-            and device.name.startswith("TP357S (")
-            and device.name.endswith(")")
-        ):
-            suffix = device.name[8:-1]
-            if suffix in suffix_to_addr:
-                matched = suffix_to_addr[suffix]
+        matched = _match_device_address(
+            device, addresses_upper, uuid_to_addr, suffix_to_addr
+        )
         if matched and matched not in found:
             found[matched] = device
             if verbose:
@@ -124,7 +173,7 @@ def make_datetime_cmd(now: datetime.datetime | None = None) -> bytes:
     requests until it has received a datetime sync on the current connection.
     """
     if now is None:
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(timezone.utc)
     p = bytes(
         [
             0xA5,
@@ -153,7 +202,7 @@ def make_history_cmds(count: int, now: datetime.datetime | None = None) -> tuple
         (cmd1, cmd2, cmd3) — write these in order, ~200ms apart.
     """
     if now is None:
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(timezone.utc)
     lo, hi = count & 0xFF, (count >> 8) & 0xFF
     cmd1 = bytes.fromhex("cccc0201000001046666")
     cmd2 = bytes.fromhex("cccc04000000046666")
@@ -227,7 +276,7 @@ def assign_timestamps(
     Returns a list of (datetime, temp, hum) tuples, oldest first.
     """
     if fetch_time is None:
-        fetch_time = datetime.datetime.now().replace(second=0, microsecond=0)
+        fetch_time = datetime.datetime.now(timezone.utc).replace(second=0, microsecond=0)
     timestamped = [
         (fetch_time - datetime.timedelta(minutes=i * interval_minutes), t, h)
         for i, (t, h) in enumerate(readings)
@@ -252,6 +301,7 @@ async def ble_fetch_history(
     uuid_map: dict[str, str] | None = None,
     direct: bool = False,
     on_devices_found=None,
+    ble_scanner: BleakScanner | None = None,
 ) -> dict[str, tuple[list[tuple[float, int]], datetime.datetime] | BaseException]:
     """
     Scan for and fetch history from multiple TP357S devices in parallel.
@@ -286,6 +336,8 @@ async def ble_fetch_history(
         on_devices_found: optional callback receiving the dict of discovered
             devices (uppercase MAC → BLEDevice) after the collective scan;
             not called in ``direct`` mode.
+        ble_scanner: optional existing scanner whose discovered-device cache
+            is used instead of starting another discovery session.
 
     Returns:
         Dict mapping uppercase address to (readings, fetch_time) or an Exception.
@@ -299,7 +351,10 @@ async def ble_fetch_history(
 
     if not direct:
         if verbose:
-            print(f"Scanning for {len(addresses)} device(s)...")
+            if ble_scanner is None:
+                print(f"Scanning for {len(addresses)} device(s)...")
+            else:
+                print(f"Checking provided scanner for {len(addresses)} device(s)...")
 
         found_devices.update(await find_devices(
             [d["address"] for d in devices_info],
@@ -307,6 +362,8 @@ async def ble_fetch_history(
             verbose=verbose,
             labels=label_map,
             uuid_map=uuid_map,
+            match_names=True,
+            ble_scanner=ble_scanner,
         ))
         if on_devices_found is not None:
             on_devices_found(found_devices)
@@ -352,7 +409,7 @@ async def ble_fetch_history(
 
                     # Compute fetch count now, inside the established connection,
                     # so `now` accurately reflects the start of the protocol exchange.
-                    now = datetime.datetime.now()
+                    now = datetime.datetime.now(timezone.utc)
                     fetch_time = now.replace(second=0, microsecond=0)
                     last_ts = last_ts_map.get(address)
                     interval_minutes = 1
@@ -394,6 +451,37 @@ async def ble_fetch_history(
     if not direct:
         tasks = [asyncio.create_task(_connect_and_fetch(addr)) for addr in addresses]
         await asyncio.gather(*tasks)
+        return results
+
+    if ble_scanner is not None:
+        async def _wait_cached_device_and_fetch(address: str) -> None:
+            found = await find_devices(
+                [address],
+                scan_timeout=scan_timeout,
+                verbose=verbose,
+                labels=label_map,
+                uuid_map=uuid_map,
+                match_names=False,
+                ble_scanner=ble_scanner,
+            )
+            device = found.get(address.upper())
+            if device is None:
+                results[address] = RuntimeError(
+                    f"Not seen advertising within {scan_timeout:.0f}s. The device "
+                    f"may be out of range, or its cached UUID may be stale — "
+                    f"re-run without --direct-from-cache (with --uuid-cache) to "
+                    f"rescan and refresh the cache."
+                )
+                return
+            found_devices[address] = device
+            await _connect_and_fetch(address)
+
+        await asyncio.gather(
+            *[
+                asyncio.create_task(_wait_cached_device_and_fetch(address))
+                for address in addresses
+            ]
+        )
         return results
 
     # ── Direct mode: dispatch each fetch as soon as its device is seen ──────

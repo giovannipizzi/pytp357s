@@ -14,6 +14,9 @@ import datetime
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from datetime import timezone
+
+from bleak import BleakScanner
 
 from . import protocol, storage, uuid_cache
 
@@ -49,7 +52,7 @@ async def fetch_live(
             direct=direct,
             on_devices_found=on_devices_found,
         )
-        ts = datetime.datetime.now().strftime(TS_FORMAT)
+        ts = datetime.datetime.now(timezone.utc).strftime(TS_FORMAT)
         return FetchResult(
             key=key,
             status="ok",
@@ -311,6 +314,7 @@ async def process_devices(
     uuid_cache_file: Optional[str] = None,
     update_uuid_cache: bool = False,
     direct_from_cache: bool = False,
+    ble_scanner: BleakScanner | None = None,
 ) -> dict[str, FetchResult]:
     """
     Fetch data from all requested devices, returning a FetchResult per device key.
@@ -331,7 +335,9 @@ async def process_devices(
     device is fetched as soon as it is seen advertising at its cached UUID
     (or MAC on Linux/Windows), matched by address only; on macOS, devices
     without a cache entry fail immediately with an explanatory error, and
-    nothing is written back.
+    nothing is written back. For history fetches, ``ble_scanner`` can provide
+    an existing scanner; its discovered-device cache is used without managing
+    the scanner or starting another discovery session.
     """
     uuid_map: dict[str, str] = {}
     if uuid_cache_file:
@@ -423,6 +429,7 @@ async def process_devices(
         uuid_map=uuid_map,
         direct=direct_from_cache,
         on_devices_found=on_devices_found,
+        ble_scanner=ble_scanner,
     )
 
     # Post-process each result: assign timestamps, verify overlap, write.
